@@ -20,6 +20,9 @@
  *                                 round the circle, so the right channel's
  *                                 bass follows the left channel's treble)
  *         roundspec -f ...       (flip: swap the bass and treble ends)
+ *         roundspec -t ...       (transparent: no black disc and no circle,
+ *                                 just the spokes floating on the screen)
+ *         roundspec -o ...       (keep the black disc but omit the circle)
  *         roundspec -k 30 ...    (hide for 30 seconds after any key is
  *                                 pressed anywhere; default 10, 0 = never)
  *         roundspec -b 120 ...   (bounce the window around the screen at
@@ -88,6 +91,8 @@ static int   unmirrored = 0;        /* set with -u                  */
 static int   flipped = 0;           /* set with -f                  */
 static double bounce = 0;           /* pixels per second; set with -b */
 static double hide_secs = 10;       /* hide this long after a key press; -k */
+static int   transparent = 0;       /* no background, no circle; set with -t */
+static int   no_circle = 0;         /* no circle outline; set with -o */
 static double turn_secs = 60.0;     /* seconds per full turn; set with -r */
 static double spoke_scale = 1.0;    /* length multiplier; set with -s */
 
@@ -171,16 +176,14 @@ static void analyse(int ch)
     }
 }
 
-static void draw(Display *dpy, Drawable d, GC gc, unsigned long fg,
-                 unsigned long bg, int w, int h)
+/* Direction of the dividing axis right now: 45 degrees, slowly turning. */
+static double axis_now(void)
 {
-    double cx = w / 2.0, cy = h / 2.0;
-    double R = (w < h ? w : h) / 2.0 - 2;
-    double axis = M_PI / 4;             /* direction of the dividing axis */
-    struct timespec now;
+    double axis = M_PI / 4;
 
-    if (turn_secs != 0) {               /* let the axis turn slowly */
+    if (turn_secs != 0) {
         static double t0;
+        struct timespec now;
         double t;
         clock_gettime(CLOCK_MONOTONIC, &now);
         t = now.tv_sec + now.tv_nsec / 1e9;
@@ -188,16 +191,36 @@ static void draw(Display *dpy, Drawable d, GC gc, unsigned long fg,
             t0 = t;                     /* start at 45 degrees */
         axis += 2 * M_PI * fmod(t - t0, fabs(turn_secs)) / turn_secs;
     }
+    return axis;
+}
+
+/*
+ * Draw one picture.  With mask set, d is a 1-bit pixmap and everything is
+ * drawn with 1 on a background of 0: that is the window shape used for the
+ * transparent mode, where only the spokes themselves are part of the window.
+ */
+static void draw(Display *dpy, Drawable d, GC gc, unsigned long fg,
+                 unsigned long bg, int w, int h, double axis, int mask)
+{
+    double cx = w / 2.0, cy = h / 2.0;
+    double R = (w < h ? w : h) / 2.0 - 2;
     int ch, i;
 
     XSetForeground(dpy, gc, bg);
     XFillRectangle(dpy, d, gc, 0, 0, w, h);
     if (R < 10)
         return;
-    XSetForeground(dpy, gc, fg);
-
-    XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
-    XDrawArc(dpy, d, gc, cx - R, cy - R, 2 * R, 2 * R, 0, 360 * 64);
+    if (!no_circle && !transparent) {
+        XSetForeground(dpy, gc, fg);
+        XSetLineAttributes(dpy, gc, 2, LineSolid, CapRound, JoinRound);
+        XDrawArc(dpy, d, gc, cx - R, cy - R, 2 * R, 2 * R, 0, 360 * 64);
+    }
+    if (transparent) {
+        /* A small hub, so there is always something to see and to grab. */
+        int hub = spoke_width / 2 + 3;
+        XSetForeground(dpy, gc, mask ? 1 : band_colour[BANDS / 2]);
+        XFillArc(dpy, d, gc, cx - hub, cy - hub, 2 * hub, 2 * hub, 0, 360 * 64);
+    }
 
     /*
      * One spoke per band, from the centre towards the rim; a band at full
@@ -221,7 +244,7 @@ static void draw(Display *dpy, Drawable d, GC gc, unsigned long fg,
                 a = axis + dir * M_PI * frac;
             double v = level[ch][i] * spoke_scale;
             double r = (v > 1 ? 1 : v) * R;     /* never past the rim */
-            XSetForeground(dpy, gc, band_colour[i]);
+            XSetForeground(dpy, gc, mask ? 1 : band_colour[i]);
             XDrawLine(dpy, d, gc, cx, cy, cx + r * cos(a), cy - r * sin(a));
         }
     }
@@ -326,7 +349,7 @@ int main(int argc, char **argv)
     int on_top = 1, obscured = 0, debug = 0;
     double last_raise = 0;
 
-    while ((opt = getopt(argc, argv, "w:s:c:r:g:Tn:dufb:k:")) != -1) {
+    while ((opt = getopt(argc, argv, "w:s:c:r:g:Tn:dufb:k:to")) != -1) {
         if (opt == 'w' && atoi(optarg) > 0) {
             spoke_width = atoi(optarg);
         } else if (opt == 's' && atof(optarg) > 0) {
@@ -336,6 +359,10 @@ int main(int argc, char **argv)
         } else if (opt == 'n' && atoi(optarg) >= 256 && atoi(optarg) <= NMAX &&
                    (atoi(optarg) & (atoi(optarg) - 1)) == 0) {
             N = atoi(optarg);
+        } else if (opt == 't') {
+            transparent = 1;
+        } else if (opt == 'o') {
+            no_circle = 1;
         } else if (opt == 'k') {
             hide_secs = atof(optarg);
         } else if (opt == 'b' && atof(optarg) > 0) {
@@ -355,7 +382,7 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr, "usage: %s [-w width] [-s scale] [-c from,to] [-r secs] "
                     "[-g WxH+X+Y] [-T] [-n fftsize] [-u] [-f] [-b speed] "
-                    "[-k secs] [-d] "
+                    "[-k secs] [-t] [-o] [-d] "
                     "[capture-device] [rate]\n",
                     argv[0]);
             return 1;
@@ -479,7 +506,22 @@ int main(int argc, char **argv)
     long hints[5] = { 2, 0, 0, 0, 0 };          /* flags=decorations, none */
     XChangeProperty(dpy, win, motif, motif, 32, PropModeReplace,
                     (unsigned char *)hints, 5);
-    set_round_shape(dpy, win, w, h);
+    if (transparent) {
+        /*
+         * Transparent mode: the window's shape is redrawn for every picture
+         * so that only the spokes exist.  Bypass the window manager
+         * (override-redirect) so it does not have to re-fit a frame 60 times
+         * a second, and paint no background, so nothing flashes black.
+         */
+        XSetWindowAttributes at;
+        at.override_redirect = True;
+        XChangeWindowAttributes(dpy, win, CWOverrideRedirect, &at);
+        XSetWindowBackgroundPixmap(dpy, win, None);
+        XShapeCombineRectangles(dpy, win, ShapeBounding, 0, 0, NULL, 0,
+                                ShapeSet, Unsorted);
+    } else {
+        set_round_shape(dpy, win, w, h);
+    }
     int drag_x = 0, drag_y = 0;                 /* pointer offset while dragging */
 
     /* Bouncing: window position (top-left, screen coordinates) and velocity. */
@@ -500,6 +542,8 @@ int main(int argc, char **argv)
     XSetGraphicsExposures(dpy, gc, False);
     int depth = DefaultDepth(dpy, scr);
     Pixmap pix = XCreatePixmap(dpy, win, w, h, depth);
+    Pixmap maskpix = XCreatePixmap(dpy, win, w, h, 1);
+    GC mgc = XCreateGC(dpy, maskpix, 0, NULL);
 
     double last_draw = 0, last_audio = 0, dbg_time = 0;
     long dbg_frames = 0, dbg_reads = 0, dbg_draws = 0;
@@ -595,7 +639,9 @@ int main(int argc, char **argv)
                 h = ev.xconfigure.height;
                 XFreePixmap(dpy, pix);
                 pix = XCreatePixmap(dpy, win, w, h, depth);
-                if (!hidden)
+                XFreePixmap(dpy, maskpix);
+                maskpix = XCreatePixmap(dpy, win, w, h, 1);
+                if (!hidden && !transparent)
                     set_round_shape(dpy, win, w, h);
             } else if (ev.type == VisibilityNotify) {
                 obscured = ev.xvisibility.state != VisibilityUnobscured;
@@ -637,7 +683,7 @@ int main(int argc, char **argv)
             if (want && !hidden)
                 XShapeCombineRectangles(dpy, win, ShapeBounding, 0, 0,
                                         NULL, 0, ShapeSet, Unsorted);
-            else if (!want && hidden)
+            else if (!want && hidden && !transparent)
                 set_round_shape(dpy, win, w, h);
             hidden = want;
         }
@@ -655,7 +701,13 @@ int main(int argc, char **argv)
         analyse(1);
         dbg_draws++;
         if (!hidden) {
-            draw(dpy, pix, gc, fg, bg, w, h);
+            double axis = axis_now();
+            if (transparent) {          /* the window is exactly the spokes */
+                draw(dpy, maskpix, mgc, 1, 0, w, h, axis, 1);
+                XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, maskpix,
+                                  ShapeSet);
+            }
+            draw(dpy, pix, gc, fg, bg, w, h, axis, 0);
             XCopyArea(dpy, pix, win, gc, 0, 0, w, h, 0, 0);
         }
         XSync(dpy, False);      /* wait for the server, so frames never queue up */
