@@ -23,6 +23,9 @@
  *         roundspec -t ...       (transparent: no black disc and no circle,
  *                                 just the spokes floating on the screen)
  *         roundspec -o ...       (keep the black disc but omit the circle)
+ *         roundspec -p 30 ...    (after 30 seconds of silence, stop updating
+ *                                 and show nothing until the music returns;
+ *                                 default 5, 0 = never stop)
  *         roundspec -k 30 ...    (hide for 30 seconds after any key is
  *                                 pressed anywhere; default 10, 0 = never)
  *         roundspec -b 120 ...   (bounce the window around the screen at
@@ -93,6 +96,7 @@ static double bounce = 0;           /* pixels per second; set with -b */
 static double hide_secs = 10;       /* hide this long after a key press; -k */
 static int   transparent = 0;       /* no background, no circle; set with -t */
 static int   no_circle = 0;         /* no circle outline; set with -o */
+static double pause_secs = 5;       /* silence before going blank; set with -p */
 static double turn_secs = 60.0;     /* seconds per full turn; set with -r */
 static double spoke_scale = 1.0;    /* length multiplier; set with -s */
 
@@ -176,21 +180,16 @@ static void analyse(int ch)
     }
 }
 
-/* Direction of the dividing axis right now: 45 degrees, slowly turning. */
-static double axis_now(void)
+/*
+ * Direction of the dividing axis: 45 degrees, slowly turning.  t is the
+ * time the animation has been running, which stands still while paused.
+ */
+static double axis_at(double t)
 {
     double axis = M_PI / 4;
 
-    if (turn_secs != 0) {
-        static double t0;
-        struct timespec now;
-        double t;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        t = now.tv_sec + now.tv_nsec / 1e9;
-        if (t0 == 0)
-            t0 = t;                     /* start at 45 degrees */
-        axis += 2 * M_PI * fmod(t - t0, fabs(turn_secs)) / turn_secs;
-    }
+    if (turn_secs != 0)
+        axis += 2 * M_PI * fmod(t, fabs(turn_secs)) / turn_secs;
     return axis;
 }
 
@@ -349,7 +348,7 @@ int main(int argc, char **argv)
     int on_top = 1, obscured = 0, debug = 0;
     double last_raise = 0;
 
-    while ((opt = getopt(argc, argv, "w:s:c:r:g:Tn:dufb:k:to")) != -1) {
+    while ((opt = getopt(argc, argv, "w:s:c:r:g:Tn:dufb:k:top:")) != -1) {
         if (opt == 'w' && atoi(optarg) > 0) {
             spoke_width = atoi(optarg);
         } else if (opt == 's' && atof(optarg) > 0) {
@@ -359,6 +358,8 @@ int main(int argc, char **argv)
         } else if (opt == 'n' && atoi(optarg) >= 256 && atoi(optarg) <= NMAX &&
                    (atoi(optarg) & (atoi(optarg) - 1)) == 0) {
             N = atoi(optarg);
+        } else if (opt == 'p') {
+            pause_secs = atof(optarg);
         } else if (opt == 't') {
             transparent = 1;
         } else if (opt == 'o') {
@@ -382,7 +383,7 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr, "usage: %s [-w width] [-s scale] [-c from,to] [-r secs] "
                     "[-g WxH+X+Y] [-T] [-n fftsize] [-u] [-f] [-b speed] "
-                    "[-k secs] [-t] [-o] [-d] "
+                    "[-k secs] [-t] [-o] [-p secs] [-d] "
                     "[capture-device] [rate]\n",
                     argv[0]);
             return 1;
@@ -486,7 +487,8 @@ int main(int argc, char **argv)
     sh.x = wx; sh.y = wy; sh.width = w; sh.height = h;
     XSetWMNormalHints(dpy, win, &sh);
     XSelectInput(dpy, win, StructureNotifyMask | KeyPressMask |
-                 ButtonPressMask | Button1MotionMask | VisibilityChangeMask);
+                 ButtonPressMask | Button1MotionMask | VisibilityChangeMask |
+                 0);
 
     /*
      * Staying on top.  Modern window managers do it for us when asked with
@@ -530,7 +532,8 @@ int main(int argc, char **argv)
     double vel_y = bounce * sin(40 * M_PI / 180);
     int have_pos = 0;
 
-    int hidden = 0;                     /* invisible because of typing */
+    int hidden = 0;                     /* window currently has an empty shape */
+    int typing = 0;                     /* keyboard used within hide_secs */
     double last_key = 0;
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
@@ -546,6 +549,8 @@ int main(int argc, char **argv)
     GC mgc = XCreateGC(dpy, maskpix, 0, NULL);
 
     double last_draw = 0, last_audio = 0, dbg_time = 0;
+    double last_sound = 0;              /* when a non-silent sample last came */
+    double anim_time = 0;               /* seconds of animation, minus pauses */
     long dbg_frames = 0, dbg_reads = 0, dbg_draws = 0;
     int dbg_peak = 0;
     while (running) {
@@ -555,7 +560,7 @@ int main(int argc, char **argv)
          * (so it cannot overflow) but adds no delay, because it is emptied
          * every couple of milliseconds.
          */
-        int i, n, total = 0;
+        int i, n, total = 0, loud = 0;
 
         int reads = 0;
 
@@ -563,6 +568,11 @@ int main(int argc, char **argv)
             for (i = 0; i < n * 2; i++)
                 if (abs(buf[i]) > dbg_peak)
                     dbg_peak = abs(buf[i]);
+            for (i = 0; i < n * 2; i++)
+                if (abs(buf[i]) > 1) {  /* more than the last bit flickering */
+                    loud = 1;
+                    break;
+                }
             dbg_frames += n;
             dbg_reads++;
             for (i = 0; i < n; i++) {
@@ -582,6 +592,16 @@ int main(int argc, char **argv)
         double tnow = ts.tv_sec + ts.tv_nsec / 1e9;
         if (total)
             last_audio = tnow;
+        if (loud || last_sound == 0)    /* (count the start as sound) */
+            last_sound = tnow;
+
+        /*
+         * Paused: no sound (no audio at all, or pure silence) for
+         * pause_secs.  Until then everything carries on, with the spokes
+         * falling back to nothing.  After that the window disappears and
+         * nothing is measured, drawn, turned or bounced until sound returns.
+         */
+        int paused = pause_secs > 0 && tnow - last_sound > pause_secs;
         if (debug && tnow - dbg_time >= 1) {
             float top = 0;
             for (i = 0; i < BANDS; i++)
@@ -594,15 +614,17 @@ int main(int argc, char **argv)
             dbg_frames = dbg_reads = dbg_draws = dbg_peak = 0;
             dbg_time = tnow;
         }
-        if (tnow - last_draw < 1.0 / FPS) {
-            usleep(2000);               /* too soon for another picture */
+        if (tnow - last_draw < (paused ? 0.05 : 1.0 / FPS)) {
+            usleep(paused ? 10000 : 2000);  /* too soon for another picture */
             continue;
         }
+        if (!paused && last_draw)
+            anim_time += tnow - last_draw > 0.1 ? 0.1 : tnow - last_draw;
         if (tnow - last_audio > 0.2)    /* no audio: let the spokes fall */
             memset(ring, 0, sizeof ring);
         decay = last_draw ? exp(-(tnow - last_draw) / DECAY_T) : 1;
 
-        if (bounce > 0 && last_draw) {
+        if (bounce > 0 && last_draw && !paused) {
             /* The disc (not the window rectangle) turns at the screen edges. */
             double dt = tnow - last_draw;
             int d = w < h ? w : h, ox = (w - d) / 2, oy = (h - d) / 2;
@@ -672,14 +694,19 @@ int main(int argc, char **argv)
              * keyboard has been quiet for hide_secs.
              */
             char keys[32];
-            int any = 0, want;
+            int any = 0;
 
             XQueryKeymap(dpy, keys);
             for (i = 0; i < 32; i++)
                 any |= keys[i];
             if (any)
                 last_key = tnow;
-            want = last_key && tnow - last_key < hide_secs;
+            typing = last_key && tnow - last_key < hide_secs;
+        }
+
+        /* Invisible while someone types, and while paused. */
+        {
+            int want = typing || paused;
             if (want && !hidden)
                 XShapeCombineRectangles(dpy, win, ShapeBounding, 0, 0,
                                         NULL, 0, ShapeSet, Unsorted);
@@ -697,11 +724,13 @@ int main(int argc, char **argv)
             }
         }
 
-        analyse(0);
-        analyse(1);
-        dbg_draws++;
+        if (!paused) {
+            analyse(0);
+            analyse(1);
+            dbg_draws++;
+        }
         if (!hidden) {
-            double axis = axis_now();
+            double axis = axis_at(anim_time);
             if (transparent) {          /* the window is exactly the spokes */
                 draw(dpy, maskpix, mgc, 1, 0, w, h, axis, 1);
                 XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, maskpix,
