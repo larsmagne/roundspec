@@ -42,6 +42,9 @@
  *         roundspec -c green,yellow,red plughw:Loopback,1,0
  *                   (bass-to-treble gradient: 2 or more X colour names or
  *                    '#rrggbb' values, separated by commas)
+ *         roundspec -C red,yellow plughw:Loopback,1,0
+ *                   (colour by distance instead: red at the centre, growing
+ *                    yellow towards the rim; same kind of list as -c)
  *         roundspec -w 6 plughw:Loopback,1,0     (6 pixel wide spokes)
  *         roundspec -s 1.5 plughw:Loopback,1,0   (spokes 1.5 times longer)
  *         roundspec plughw:Loopback,1,0
@@ -89,6 +92,9 @@ static float window[NMAX];
 static float level[2][BANDS];       /* smoothed 0..1 band levels    */
 static int   band_lo[BANDS], band_hi[BANDS];
 static unsigned long band_colour[BANDS];
+#define RSTEPS 48                   /* colour steps from centre to rim */
+static const char *radial = NULL;   /* centre-to-rim colour list; set with -C */
+static unsigned long radial_colour[RSTEPS];
 static int   spoke_width = 2;       /* pixels; set with -w          */
 static int   unmirrored = 0;        /* set with -u                  */
 static int   flipped = 0;           /* set with -f                  */
@@ -217,7 +223,8 @@ static void draw(Display *dpy, Drawable d, GC gc, unsigned long fg,
     if (transparent) {
         /* A small hub, so there is always something to see and to grab. */
         int hub = spoke_width / 2 + 3;
-        XSetForeground(dpy, gc, mask ? 1 : band_colour[BANDS / 2]);
+        XSetForeground(dpy, gc, mask ? 1 : radial ? radial_colour[0]
+                                : band_colour[BANDS / 2]);
         XFillArc(dpy, d, gc, cx - hub, cy - hub, 2 * hub, 2 * hub, 0, 360 * 64);
     }
 
@@ -243,8 +250,29 @@ static void draw(Display *dpy, Drawable d, GC gc, unsigned long fg,
                 a = axis + dir * M_PI * frac;
             double v = level[ch][i] * spoke_scale;
             double r = (v > 1 ? 1 : v) * R;     /* never past the rim */
-            XSetForeground(dpy, gc, mask ? 1 : band_colour[i]);
-            XDrawLine(dpy, d, gc, cx, cy, cx + r * cos(a), cy - r * sin(a));
+            if (radial && !mask) {
+                /*
+                 * Colour by distance from the centre: draw the spoke as a
+                 * chain of short pieces, inner ones first, each in the
+                 * colour for its distance.  A short spoke only gets the
+                 * inner colours; a full one runs through the whole list.
+                 */
+                double ca = cos(a), sa = sin(a);
+                int k;
+                for (k = 0; k < RSTEPS; k++) {
+                    double r0 = R * k / RSTEPS, r1 = R * (k + 1) / RSTEPS;
+                    if (r0 >= r && k > 0)
+                        break;
+                    if (r1 > r)
+                        r1 = r;
+                    XSetForeground(dpy, gc, radial_colour[k]);
+                    XDrawLine(dpy, d, gc, cx + r0 * ca, cy - r0 * sa,
+                              cx + r1 * ca, cy - r1 * sa);
+                }
+            } else {
+                XSetForeground(dpy, gc, mask ? 1 : band_colour[i]);
+                XDrawLine(dpy, d, gc, cx, cy, cx + r * cos(a), cy - r * sin(a));
+            }
         }
     }
 }
@@ -325,6 +353,49 @@ static int read_audio(snd_pcm_t *pcm, short *buf)
     }
 }
 
+/*
+ * Turn a comma-separated colour list into n colours gliding from the first
+ * to the last.  Returns 0 (after complaining) if the list is no good.
+ */
+static int make_gradient(Display *dpy, int scr, const char *spec,
+                         unsigned long *out, int n, unsigned long fallback)
+{
+    XColor stop[MAX_STOPS];
+    int nstops = 0;
+    char *list = strdup(spec), *name;
+
+    for (name = strtok(list, ","); name; name = strtok(NULL, ",")) {
+        if (nstops == MAX_STOPS ||
+            !XParseColor(dpy, DefaultColormap(dpy, scr), name, &stop[nstops])) {
+            fprintf(stderr, "bad colour list \"%s\" (at \"%s\"); use up to %d "
+                    "names or #rrggbb values separated by commas\n",
+                    spec, name, MAX_STOPS);
+            return 0;
+        }
+        nstops++;
+    }
+    free(list);
+    if (nstops == 0) {
+        fprintf(stderr, "empty colour list\n");
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        double t = nstops > 1 ? (double)i / (n - 1) * (nstops - 1) : 0;
+        int k = (int)t;
+        if (k > nstops - 2)
+            k = nstops > 1 ? nstops - 2 : 0;
+        double f = t - k;
+        XColor *p = &stop[k], *q = &stop[nstops > 1 ? k + 1 : k], c;
+        c.red   = p->red   + f * (q->red   - p->red);
+        c.green = p->green + f * (q->green - p->green);
+        c.blue  = p->blue  + f * (q->blue  - p->blue);
+        c.flags = DoRed | DoGreen | DoBlue;
+        out[i] = XAllocColor(dpy, DefaultColormap(dpy, scr), &c)
+                 ? c.pixel : fallback;
+    }
+    return 1;
+}
+
 /* Clip the window to the circle, so only the disc is visible on screen. */
 static void set_round_shape(Display *dpy, Window win, int w, int h)
 {
@@ -348,7 +419,7 @@ int main(int argc, char **argv)
     int on_top = 1, obscured = 0, debug = 0;
     double last_raise = 0;
 
-    while ((opt = getopt(argc, argv, "w:s:c:r:g:Tn:dufb:k:top:")) != -1) {
+    while ((opt = getopt(argc, argv, "w:s:c:r:g:Tn:dufb:k:top:C:")) != -1) {
         if (opt == 'w' && atoi(optarg) > 0) {
             spoke_width = atoi(optarg);
         } else if (opt == 's' && atof(optarg) > 0) {
@@ -378,10 +449,13 @@ int main(int argc, char **argv)
             on_top = 0;
         } else if (opt == 'g') {
             geometry = optarg;
+        } else if (opt == 'C') {
+            radial = optarg;
         } else if (opt == 'c') {
             gradient = optarg;
         } else {
-            fprintf(stderr, "usage: %s [-w width] [-s scale] [-c from,to] [-r secs] "
+            fprintf(stderr, "usage: %s [-w width] [-s scale] [-c from,to] [-C centre,rim] "
+                    "[-r secs] "
                     "[-g WxH+X+Y] [-T] [-n fftsize] [-u] [-f] [-b speed] "
                     "[-k secs] [-t] [-o] [-p secs] [-d] "
                     "[capture-device] [rate]\n",
@@ -429,35 +503,10 @@ int main(int argc, char **argv)
         XAllocColor(dpy, DefaultColormap(dpy, scr), &col))
         fg = col.pixel;
 
-    /* Parse the comma-separated gradient and give every band its colour. */
-    XColor stop[MAX_STOPS];
-    int nstops = 0;
-    char *list = strdup(gradient), *name;
-    for (name = strtok(list, ","); name; name = strtok(NULL, ",")) {
-        if (nstops == MAX_STOPS ||
-            !XParseColor(dpy, DefaultColormap(dpy, scr), name, &stop[nstops])) {
-            fprintf(stderr, "bad colour list \"%s\" (at \"%s\"); use up to %d "
-                    "names or #rrggbb values separated by commas\n",
-                    gradient, name, MAX_STOPS);
-            return 1;
-        }
-        nstops++;
-    }
-    free(list);
-    for (int i = 0; i < BANDS; i++) {
-        double t = nstops > 1 ? (double)i / (BANDS - 1) * (nstops - 1) : 0;
-        int k = (int)t;
-        if (k > nstops - 2)
-            k = nstops > 1 ? nstops - 2 : 0;
-        double f = t - k;
-        XColor *p = &stop[k], *q = &stop[nstops > 1 ? k + 1 : k], c;
-        c.red   = p->red   + f * (q->red   - p->red);
-        c.green = p->green + f * (q->green - p->green);
-        c.blue  = p->blue  + f * (q->blue  - p->blue);
-        c.flags = DoRed | DoGreen | DoBlue;
-        band_colour[i] = XAllocColor(dpy, DefaultColormap(dpy, scr), &c)
-                         ? c.pixel : fg;
-    }
+    /* Every band gets its colour; with -C, every distance from the centre. */
+    if (!make_gradient(dpy, scr, gradient, band_colour, BANDS, fg) ||
+        (radial && !make_gradient(dpy, scr, radial, radial_colour, RSTEPS, fg)))
+        return 1;
 
     int wx = 0, wy = 0, placed = 0;
     if (geometry) {
